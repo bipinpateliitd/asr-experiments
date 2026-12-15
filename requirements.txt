@@ -1,0 +1,10 @@
+# Qwen3-ASR notebooks
+# python 3.12 recommended
+#
+# sagemaker gpu (g4dn / g5 / g6):  pip install -r requirements.txt
+# mac (no vllm):                    change the first line to: qwen-asr==0.0.6
+
+qwen-asr[vllm]==0.0.6
+huggingface_hub
+soundfile
+ipykernel

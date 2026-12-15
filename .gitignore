@@ -1,0 +1,23 @@
+# audio data (too large / not shared)
+data/
+*.zip
+!asr_notebooks.zip
+*.mp3
+*.wav
+*.flac
+*.m4a
+
+# model weights (download with snapshot_download)
+*.safetensors
+*.bin
+*.pt
+*.gguf
+
+# python / jupyter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+.env
+.DS_Store

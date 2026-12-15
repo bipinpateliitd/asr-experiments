@@ -1,4 +1,4 @@
-# ASR experiments: Qwen3-ASR, Voxtral and Liquid LFM3-Omni
+# ASR experiments: Qwen3-ASR, Voxtral, Liquid LFM3-Omni and Qwen2.5-Omni
 
 Notebooks for transcribing long audio (split into ~4 min chunks, mostly Hindi) and timing
 inference on AWS SageMaker GPUs (g4dn T4, g5 A10G, g6 L4).
@@ -17,6 +17,7 @@ inference on AWS SageMaker GPUs (g4dn T4, g5 A10G, g6 L4).
 | 10 | `10_batch_inference_t4.ipynb` | Batched Qwen3-ASR inference on T4 |
 | 11 | `11_inference_vllm_voxtral_*.ipynb` | Mistral Voxtral-Mini-3B with vLLM |
 | 12 | `12_inference_lfm3_omni.ipynb` | Liquid AI LFM3-Omni-2B with Transformers |
+| 13 | `13_inference_vllm_qwen2.5_omni_3b.ipynb` | Qwen2.5-Omni-3B with vLLM (30 s segments) |
 | – | `lg-3.ipynb` | LangGraph scratch notebook |
 
 ## Layout
@@ -34,6 +35,6 @@ data/                    # audio chunks (not in git): data/chunks/output_mp3, ou
 pip install -r requirements.txt          # Qwen3-ASR notebooks
 ```
 
-Voxtral (11) and LFM3-Omni (12) need their own venv; the install cell is at the top of each notebook.
+Voxtral (11), LFM3-Omni (12) and Qwen2.5-Omni (13) need their own venv; the install cell is at the top of each notebook.
 Put your audio chunks in `data/chunks/output_mp3/` and `data/chunks/output_wav/`, and download model
 weights with the `snapshot_download` cell in each notebook.

@@ -793,18 +793,39 @@ def _produce(q: queue.Queue, query: str, crn: str, account_id: str, first_name: 
     try:
         q.put({"seq": seq, **tracing.trace_event(recorder.span)})
     except Exception:  # tracing never breaks a turn
-        q.put({"seq": seq, "type": "trace", "session_id": session_id})
+        q.put({"seq": seq, "type": "trace", "bot_session_id": session_id})
+
+    # every span started in this turn's trace from here on is kept, for the trace_spans event before "end"
+    tracing.start_collecting(recorder.span)
+    spans_sent = False
+
+    def put(event: dict) -> None:
+        """One event to the client (with its seq); the turn's span tree (trace_spans) goes just before its
+        last event (end, or error), once."""
+
+        nonlocal seq, spans_sent
+
+        if event.get("type") in ("end", "error") and not spans_sent and tracing.STREAM_SPANS:
+            spans_sent = True
+            try:
+                seq += 1
+                q.put({"seq": seq, **tracing.spans_event(recorder.span)})
+            except Exception:  # tracing never breaks a turn
+                pass
+
+        seq += 1
+        q.put({"seq": seq, **event})
+        recorder.feed({"seq": seq, **event})
 
     try:
         build = _init_events if query == INIT_SIGNAL else _answer_events
         args = (crn, account_id, first_name, session_id)
         events = build(*args) if query == INIT_SIGNAL else build(query, *args)
-        for seq, event in enumerate(events, start=seq + 1):
+        for event in events:
             if event.get("widget_type") in NOT_ANSWER_WIDGETS:
                 title_widgets.add(event["widget_id"])
             text_sent = text_sent or (event.get("type") == "content_delta" and event.get("widget_id") not in title_widgets)
-            q.put({"seq": seq, **event})
-            recorder.feed({"seq": seq, **event})
+            put(event)
     except Exception as exc:
         failed = True
         if log.is_throttling(exc):
@@ -815,13 +836,12 @@ def _produce(q: queue.Queue, query: str, crn: str, account_id: str, first_name: 
         # a chat turn that failed before any text reached the customer still gets a friendly reply, never
         # an empty one; once text was streamed it cannot be replaced, so only the error event follows
         if query != INIT_SIGNAL and not text_sent:
-            for seq, event in enumerate([*_text_events(FALLBACK_REPLY), _fallback_end()], start=seq + 1):
-                q.put({"seq": seq, **event})
-                recorder.feed({"seq": seq, **event})
+            for event in [*_text_events(FALLBACK_REPLY), _fallback_end()]:
+                put(event)
         else:
-            q.put({"type": "error", "error": str(exc)})
-            recorder.feed({"type": "error", "error": str(exc)})
+            put({"type": "error", "error": str(exc)})
     finally:
+        tracing.stop_collecting(recorder.span)
         # one customer insight record per question (CUSTOMER_INSIGHTS_CAPTURE.md); never for the init call
         if query != INIT_SIGNAL:
             insights.emit_turn(recorder.sent, recorder.first_text_ms, failed)

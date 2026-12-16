@@ -25,6 +25,7 @@ import hashlib
 import inspect
 import json
 import re
+import threading
 import time
 from functools import wraps
 
@@ -328,7 +329,7 @@ def trace_event(span_) -> dict:
     """The stream's "trace" event: every id needed to find this turn in CloudWatch, sent to the middleware before
     the graph runs (so before the first status message and the first answer token).
 
-        {"type": "trace", "session_id", "query_id", "request_id", "trace_id", "xray_trace_id", "span_id"}
+        {"type": "trace", "bot_session_id", "bot_query_id", "bot_request_id", "bot_trace_id", "bot_xray_trace_id", "bot_span_id"}
 
     session_id is AgentCore's runtime session, query_id the middleware's queryId, request_id AgentCore's request
     id (X-Amzn-Bedrock-AgentCore-Runtime-Request-Id; the correlation_id of every log line). trace_id is the
@@ -341,13 +342,167 @@ def trace_event(span_) -> dict:
     trace_id = trace.format_trace_id(context.trace_id) if context.is_valid else ""
     return {
         "type": "trace",
-        "session_id": log.request_session_id(),
-        "query_id": log.request_query_id(),
-        "request_id": log.request_correlation_id(),
-        "trace_id": trace_id,
-        "xray_trace_id": f"1-{trace_id[:8]}-{trace_id[8:]}" if trace_id else "",
-        "span_id": trace.format_span_id(context.span_id) if context.is_valid else "",
+        "bot_session_id": log.request_session_id(),
+        "bot_query_id": log.request_query_id(),
+        "bot_request_id": log.request_correlation_id(),
+        "bot_trace_id": trace_id,
+        "bot_xray_trace_id": f"1-{trace_id[:8]}-{trace_id[8:]}" if trace_id else "",
+        "bot_span_id": trace.format_span_id(context.span_id) if context.is_valid else "",
     }
+
+
+# ============================================================
+# Every span of the turn, for the stream (app.py: the "trace_spans" event before "end")
+# ============================================================
+
+# send the turn's span tree to the middleware before the end event; False sends nothing
+STREAM_SPANS = True
+# most spans listed in that event (a long report-agent turn makes many model / tool spans)
+MAX_STREAM_SPANS = 300
+
+try:
+    from opentelemetry.sdk.trace import SpanProcessor as _SpanProcessorBase
+except Exception:  # no SDK (a local run without ADOT): nothing is collected
+    _SpanProcessorBase = object
+
+# trace id -> the spans started in it while a turn of that trace is collecting
+_collected: dict[int, list] = {}
+_collecting: dict[int, int] = {}   # trace id -> turns collecting it (a reused X-Amzn-Trace-Id)
+_collect_lock = threading.Lock()
+_collector_added = False
+
+
+class _SpanCollector(_SpanProcessorBase):
+    """Keeps a reference to every span started in a trace that a turn is collecting: ours (nodes, models, KB,
+    APIs) and the ones ADOT makes itself (Bedrock / HTTP calls). Nothing else is done with them here."""
+
+    def on_start(self, span_, parent_context=None):
+        try:
+            trace_id = span_.get_span_context().trace_id
+            with _collect_lock:
+                spans = _collected.get(trace_id)
+                if spans is not None and len(spans) < MAX_STREAM_SPANS * 4:
+                    spans.append(span_)
+        except Exception:  # tracing never breaks a turn
+            pass
+
+    def on_end(self, span_):
+        pass
+
+    def shutdown(self):
+        pass
+
+    def force_flush(self, timeout_millis: int = 30000):
+        return True
+
+
+def _add_collector() -> bool:
+    global _collector_added
+
+    if _collector_added:
+        return True
+
+    provider = trace.get_tracer_provider()
+    # ADOT's SDK provider; the no-op / proxy one (no ADOT) cannot take a processor
+    if _SpanProcessorBase is object or not hasattr(provider, "add_span_processor"):
+        return False
+
+    with _collect_lock:
+        if not _collector_added:
+            provider.add_span_processor(_SpanCollector())
+            _collector_added = True
+
+    return True
+
+
+def start_collecting(span_) -> None:
+    """From now on, keep every span started in span_'s trace (span_ = the turn's span; call right after it starts)."""
+
+    try:
+        context = span_.get_span_context()
+        if not STREAM_SPANS or not context.is_valid or not _add_collector():
+            return
+        with _collect_lock:
+            _collecting[context.trace_id] = _collecting.get(context.trace_id, 0) + 1
+            _collected.setdefault(context.trace_id, [])
+    except Exception:  # tracing never breaks a turn
+        pass
+
+
+def stop_collecting(span_) -> None:
+    """Forget span_'s trace (the turn is over; call it in a finally)."""
+
+    try:
+        trace_id = span_.get_span_context().trace_id
+        with _collect_lock:
+            left = _collecting.get(trace_id, 0) - 1
+            if left > 0:
+                _collecting[trace_id] = left
+            else:
+                _collecting.pop(trace_id, None)
+                _collected.pop(trace_id, None)
+    except Exception:
+        pass
+
+
+def _span_entry(span_, turn_start: int) -> dict:
+    context = span_.get_span_context()
+    parent = getattr(span_, "parent", None)
+    start, end = getattr(span_, "start_time", None), getattr(span_, "end_time", None)
+    status = getattr(getattr(span_, "status", None), "status_code", None)
+    return {
+        "name": getattr(span_, "name", ""),
+        "bot_span_id": trace.format_span_id(context.span_id),
+        "bot_parent_span_id": trace.format_span_id(parent.span_id) if parent is not None else "",
+        # from the turn span's start, and the span's own time (None: still open when the turn ended,
+        # e.g. the turn span itself or a background job)
+        "start_offset_ms": round((start - turn_start) / 1e6) if start and turn_start else None,
+        "duration_ms": round((end - start) / 1e6) if start and end else None,
+        "status": "error" if status == StatusCode.ERROR else "ok",
+    }
+
+
+def spans_event(span_) -> dict:
+    """The stream's "trace_spans" event: every span of this turn so far, the turn span first, then its children
+    in start order, each with its parent, so the middleware can store the whole tree under trace_id.
+
+        {"type": "trace_spans", "bot_trace_id", "bot_root_span_id", "span_count", "truncated",
+         "spans": [{"name", "bot_span_id", "bot_parent_span_id", "start_offset_ms", "duration_ms", "status"}, ...]}
+
+    Only the turn span's descendants are listed (another turn sharing the trace id is left out). Work that
+    starts after the reply (background summary / profile jobs) is not in it; CloudWatch has those spans."""
+
+    context = span_.get_span_context()
+    trace_id = trace.format_trace_id(context.trace_id) if context.is_valid else ""
+    root_id = context.span_id if context.is_valid else 0
+    event = {"type": "trace_spans", "bot_trace_id": trace_id, "bot_root_span_id": trace.format_span_id(root_id) if root_id else "",
+             "span_count": 0, "truncated": False, "spans": []}
+
+    if not root_id:
+        return event
+
+    with _collect_lock:
+        started = list(_collected.get(context.trace_id) or [])
+
+    # the turn span's descendants only, by walking parent links down from it
+    children: dict[int, list] = {}
+    for item in started:
+        parent = getattr(item, "parent", None)
+        if parent is not None:
+            children.setdefault(parent.span_id, []).append(item)
+
+    mine, todo = [], [root_id]
+    while todo:
+        for item in children.get(todo.pop(), []):
+            mine.append(item)
+            todo.append(item.get_span_context().span_id)
+
+    mine.sort(key=lambda item: getattr(item, "start_time", 0) or 0)
+    turn_start = getattr(span_, "start_time", None) or 0
+    spans = [_span_entry(span_, turn_start)] + [_span_entry(item, turn_start) for item in mine[:MAX_STREAM_SPANS - 1]]
+
+    event.update(span_count=len(mine) + 1, truncated=len(mine) + 1 > MAX_STREAM_SPANS, spans=spans)
+    return event
 
 
 # ============================================================

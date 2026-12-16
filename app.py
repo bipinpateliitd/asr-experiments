@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import queue
 import re
@@ -788,34 +789,79 @@ def _produce(q: queue.Queue, query: str, crn: str, account_id: str, first_name: 
     # the session title and the status lines are not an answer: a failure after them still gets the fallback reply
     title_widgets = set()
 
-    # first event after start, before the graph runs: the ids to find this turn in CloudWatch (tracing.trace_event)
-    seq = 1
+    # the stream's order: THINKING_STATUS lines as they come, then the TITLE (first two queries), then the TRACE
+    # widget (the ids, tracing.trace_event), then the answer (MD_TEXT and the rest), then TRACE_SPANS, then end. The title and the trace event are held
+    # back until the first answer event; a title made only after the answer started goes out when it is ready.
     try:
-        q.put({"seq": seq, **tracing.trace_event(recorder.span)})
+        trace_ids = tracing.trace_event(recorder.span)
     except Exception:  # tracing never breaks a turn
-        q.put({"seq": seq, "type": "trace", "bot_session_id": session_id})
+        trace_ids = {"type": "trace", "bot_session_id": session_id}
 
     # every span started in this turn's trace from here on is kept, for the trace_spans event before "end"
     tracing.start_collecting(recorder.span)
+
+    seq = 0
     spans_sent = False
+    widget_types = {}     # widget_id -> widget_type (widget_end / content_delta carry only the id)
+    held = []             # the title's events, until the answer starts
+    trace_pending = True  # the trace event not sent yet
+
+    def send(event: dict, feed: bool = True) -> None:
+        nonlocal seq
+        seq += 1
+        q.put({"seq": seq, **event})
+        if feed:
+            recorder.feed({"seq": seq, **event})
+
+    def send_widget(widget_type: str, data: dict) -> None:
+        """An id event as its own widget (TRACE / TRACE_SPANS), like THINKING_STATUS and TITLE: widget_start,
+        one content_delta whose text is the JSON of the ids, widget_end. Not on the turn span's widget list."""
+
+        widget_id = f"w_{uuid.uuid4()}"
+        data = {k: v for k, v in data.items() if k != "type"}
+        send(_start(widget_id, widget_type), feed=False)
+        send({"type": "content_delta", "widget_id": widget_id, "text": json.dumps(data, ensure_ascii=False)}, feed=False)
+        send(_end(widget_id), feed=False)
+
+    def release() -> None:
+        """The held title, then the trace ids: once, just before the first answer event."""
+
+        nonlocal trace_pending
+        for event in held:
+            send(event)
+        held.clear()
+        if trace_pending:
+            trace_pending = False
+            send_widget("TRACE", trace_ids)
 
     def put(event: dict) -> None:
-        """One event to the client (with its seq); the turn's span tree (trace_spans) goes just before its
-        last event (end, or error), once."""
+        """One event to the client (with its seq), in the order above; the turn's span tree (trace_spans) goes
+        just before its last event (end, or error), once."""
 
-        nonlocal seq, spans_sent
+        nonlocal spans_sent
+
+        if event.get("type") == "widget_start":
+            widget_types[event.get("widget_id")] = event.get("widget_type")
+        kind = widget_types.get(event.get("widget_id")) if event.get("widget_id") else None
+
+        if kind == "THINKING_STATUS":
+            send(event)
+            return
+
+        if kind == "TITLE" and trace_pending:
+            held.append(event)
+            return
+
+        release()
 
         if event.get("type") in ("end", "error") and not spans_sent and tracing.STREAM_SPANS:
             spans_sent = True
             try:
-                seq += 1
-                q.put({"seq": seq, **tracing.spans_event(recorder.span)})
+                send_widget("TRACE_SPANS", tracing.spans_event(recorder.span))
             except Exception:  # tracing never breaks a turn
                 pass
 
-        seq += 1
-        q.put({"seq": seq, **event})
-        recorder.feed({"seq": seq, **event})
+        send(event)
 
     try:
         build = _init_events if query == INIT_SIGNAL else _answer_events
@@ -841,6 +887,9 @@ def _produce(q: queue.Queue, query: str, crn: str, account_id: str, first_name: 
         else:
             put({"type": "error", "error": str(exc)})
     finally:
+        # nothing held back is lost, even on a turn that ended without an answer event
+        with contextlib.suppress(Exception):
+            release()
         tracing.stop_collecting(recorder.span)
         # one customer insight record per question (CUSTOMER_INSIGHTS_CAPTURE.md); never for the init call
         if query != INIT_SIGNAL:
